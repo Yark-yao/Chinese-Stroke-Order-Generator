@@ -1,64 +1,153 @@
 # Chinese Stroke Order Generator (GIF)
 
-> 🌟 **Live Demo & Full Dictionary:** Check out **[HanziStroke.com](https://hanzistroke.com)** - The best place to look up Chinese character stroke order, meanings, and HSK levels.
->
-> 🖨️ **Need Printable Worksheets?** - This tool generates screen animations. For generating **custom PDF writing practice worksheets**, please use our [Worksheet Maker on HanziStroke.com](https://www.hanzistroke.com/worksheet-generator).
+Generate Chinese character stroke-order animation GIFs with Hanzi Writer, Puppeteer, and FFmpeg.
 
-A tool to generate Chinese character stroke order animation GIFs using Hanzi Writer + Puppeteer.
+> **Live demo and dictionary:** [HanziStroke.com](https://hanzistroke.com) provides stroke order, meanings, and HSK information.
+>
+> **Printable worksheets:** Use the [HanziStroke Worksheet Maker](https://www.hanzistroke.com/worksheet-generator) for custom PDF writing practice sheets.
+
+## Prerequisites
+
+- Node.js 22.12 or newer
+- [pnpm 10.34.5](https://pnpm.io/installation) through Corepack
+- [FFmpeg](https://ffmpeg.org/download.html), including `ffprobe`
+
+Install FFmpeg on macOS:
+
+```bash
+brew install ffmpeg
+```
+
+Install FFmpeg on Debian or Ubuntu:
+
+```bash
+sudo apt-get update
+sudo apt-get install ffmpeg
+```
 
 ## Installation
 
+Enable Corepack and install the lockfile-pinned dependencies:
+
 ```bash
-npm install
+corepack enable
+corepack pnpm install --frozen-lockfile
 ```
+
+Puppeteer normally installs its matching Chrome Headless Shell build during dependency installation. If that step was skipped, run:
+
+```bash
+corepack pnpm exec puppeteer browsers install chrome-headless-shell
+```
+
+You can also use an existing Chrome installation by setting `PUPPETEER_EXECUTABLE_PATH`.
 
 ## Usage
 
-Generate stroke order animation GIF for a specific Chinese character:
+Generate a GIF for one character:
 
 ```bash
-npm run generate 中
+corepack pnpm generate 中
 ```
 
-Or run directly:
+The equivalent npm-script invocation also works after dependencies are installed:
 
 ```bash
-node generate.js 中
+npm run generate -- 中
 ```
 
-If no character is specified, it will generate the animation for "中" by default.
+If no character is specified, the generator uses `中`.
 
-Generate multiple characters from a JSON file (simple array format):
+### Batch generation
+
+The default batch command reads `input/characters.json`:
 
 ```bash
-npm run batch-generate
+corepack pnpm batch-generate
 ```
 
-`input/characters.json` example:
+Use another JSON file and an optional positive concurrency value:
+
+```bash
+node generate.js path/to/characters.json 3
+```
+
+Simple array format:
 
 ```json
 ["中", "文"]
 ```
 
-The optional second argument is concurrency (default: 3).
+Legacy record format remains supported:
+
+```json
+{
+  "data": {
+    "records": [
+      { "word": "中" },
+      { "word": "文" }
+    ]
+  }
+}
+```
+
+Every entry is validated before Chrome starts. Each entry must contain exactly one Unicode character with local Hanzi Writer stroke data. Duplicate characters are generated once.
 
 ## Output
 
-Generated GIF files are saved in the `output/` directory with the filename format `{character}.gif`
+GIF files are written to `output/{character}.gif`.
+
+- Hanzi Writer canvas: 500 by 500 pixels
+- Captured GIF viewport: 540 by 540 pixels
+- Default frame rate: 15 FPS
+- Default capture duration: 10 seconds
+
+Existing output files are skipped. FFmpeg writes to a target-specific temporary file and publishes it atomically, so a failed encode cannot leave a corrupt final GIF.
+
+## Offline and security behavior
+
+After installation, generation loads both Hanzi Writer and character stroke data from local packages. HTTP and HTTPS page requests are blocked during rendering so accidental CDN access fails visibly.
+
+Chromium sandboxing is enabled by default. In a trusted container that cannot provide a browser sandbox, you may explicitly opt out:
+
+```bash
+PUPPETEER_NO_SANDBOX=1 corepack pnpm generate 中
+```
+
+Disabling the sandbox reduces browser isolation and should not be the default on developer machines or general-purpose servers.
+
+## Development checks
+
+Run syntax checks and unit/CLI/lifecycle tests:
+
+```bash
+corepack pnpm run check
+corepack pnpm test
+```
+
+Run the real offline GIF smoke test:
+
+```bash
+corepack pnpm run test:smoke
+```
+
+The smoke test creates an isolated temporary output, verifies a multi-frame 540 by 540 GIF with `ffprobe`, and removes the artifact afterward.
 
 ## Configuration
 
-You can modify the following settings in `generate.js`:
+Default rendering settings are defined in `generate.js`:
 
-- `width`: Canvas width (default: 200)
-- `height`: Canvas height (default: 200)
-- `fps`: Frame rate (default: 15)
-- `outputDir`: Output directory (default: ./output)
+- `width`: character canvas width, 500 pixels
+- `height`: character canvas height, 500 pixels
+- `fps`: frame rate, 15
+- `totalDuration`: capture duration, 10,000 milliseconds
+- `outputDir`: final GIF directory, `./output`
+- `tempDir`: temporary frame directory, `./temp`
 
-## Tech Stack
+Visual colors, stroke timing, and the HanziStroke watermark are defined in `index.html`.
 
-- **Hanzi Writer**: Chinese character stroke order animation rendering
-- **Puppeteer**: Headless browser for recording animations
-- **GIFEncoder**: GIF file generation
-- **Canvas**: Image processing
+## License
 
+The original code in this repository is released under the [MIT License](LICENSE).
+
+Character stroke data is provided by [`hanzi-writer-data`](https://github.com/chanind/hanzi-writer-data), derived from Arphic fonts and distributed under the Arphic Public License included with that package. Hanzi Writer and other dependencies retain their respective upstream licenses.

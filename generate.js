@@ -1,333 +1,470 @@
-const puppeteer = require('puppeteer');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { pathToFileURL } = require('url');
 
-// 配置参数
-const CONFIG = {
-    character: '中', // 要生成的汉字
+const puppeteer = require('puppeteer');
+
+const DEFAULT_CONFIG = Object.freeze({
+    character: '中',
     width: 500,
     height: 500,
-    fps: 15, // 帧率
+    fps: 15,
+    totalDuration: 10000,
     outputDir: './output',
     tempDir: './temp'
-};
+});
 
-// 确保输出目录存在
-if (!fs.existsSync(CONFIG.outputDir)) {
-    fs.mkdirSync(CONFIG.outputDir, { recursive: true });
-}
-if (!fs.existsSync(CONFIG.tempDir)) {
-    fs.mkdirSync(CONFIG.tempDir, { recursive: true });
+const DEFAULT_CONCURRENCY = 3;
+const CHARACTER_DATA_ROOT = path.dirname(require.resolve('hanzi-writer-data/package.json'));
+
+function delay(milliseconds) {
+    return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-// 检查FFmpeg是否可用
-function checkFFmpeg() {
+function normalizeCharacter(value) {
+    if (typeof value !== 'string') {
+        throw new TypeError('Character entries must be strings.');
+    }
+
+    const character = value.trim();
+    if (Array.from(character).length !== 1) {
+        throw new Error(`Expected exactly one Unicode character, received: ${JSON.stringify(value)}`);
+    }
+    if (/[.\/\\\u0000-\u001F\u007F\s]/u.test(character)) {
+        throw new Error(`Unsafe character value: ${JSON.stringify(character)}`);
+    }
+
+    return character;
+}
+
+function parseConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
+    if (value === undefined) {
+        return fallback;
+    }
+
+    const concurrency = Number(value);
+    if (!Number.isInteger(concurrency) || concurrency <= 0) {
+        throw new Error(`Concurrency must be a positive integer, received: ${value}`);
+    }
+
+    return concurrency;
+}
+
+function parseCharacterList(data) {
+    let entries;
+
+    if (Array.isArray(data)) {
+        entries = data;
+    } else if (data && Array.isArray(data.data?.records)) {
+        entries = data.data.records
+            .filter((record) => record && record.word !== undefined)
+            .map((record) => record.word);
+    } else {
+        throw new Error('Character JSON must be an array or contain data.records[].word.');
+    }
+
+    const characters = entries.map(normalizeCharacter);
+    if (characters.length === 0) {
+        throw new Error('Character JSON does not contain any characters.');
+    }
+
+    return [...new Set(characters)];
+}
+
+function getCharactersFromJSON(jsonPath, fsImpl = fs) {
+    let data;
     try {
-        execSync('ffmpeg -version', { stdio: 'ignore' });
-        return true;
-    } catch {
-        return false;
+        data = JSON.parse(fsImpl.readFileSync(jsonPath, 'utf8'));
+    } catch (error) {
+        throw new Error(`Failed to read character JSON at ${jsonPath}: ${error.message}`, { cause: error });
+    }
+
+    return parseCharacterList(data);
+}
+
+function assertDirectChild(rootPath, childPath, label) {
+    const root = path.resolve(rootPath);
+    const child = path.resolve(childPath);
+
+    if (path.dirname(child) !== root || child === root) {
+        throw new Error(`${label} must be a direct child of ${root}.`);
+    }
+
+    return child;
+}
+
+function resolveTargetPaths(character, config = DEFAULT_CONFIG) {
+    const outputRoot = path.resolve(config.outputDir);
+    const tempRoot = path.resolve(config.tempDir);
+    const outputPath = assertDirectChild(outputRoot, path.join(outputRoot, `${character}.gif`), 'Output path');
+    const tempFrameDir = assertDirectChild(tempRoot, path.join(tempRoot, character), 'Temporary path');
+    const temporaryGifPath = assertDirectChild(tempFrameDir, path.join(tempFrameDir, 'encoded.gif'), 'Temporary GIF path');
+
+    return {
+        outputRoot,
+        tempRoot,
+        outputPath,
+        tempFrameDir,
+        temporaryGifPath
+    };
+}
+
+function loadCharacterData(character, options = {}) {
+    const fsImpl = options.fsImpl || fs;
+    const dataRoot = path.resolve(options.dataRoot || CHARACTER_DATA_ROOT);
+    const dataPath = assertDirectChild(dataRoot, path.join(dataRoot, `${character}.json`), 'Character data path');
+
+    if (!fsImpl.existsSync(dataPath)) {
+        throw new Error(`No local Hanzi Writer data is available for "${character}".`);
+    }
+
+    try {
+        return JSON.parse(fsImpl.readFileSync(dataPath, 'utf8'));
+    } catch (error) {
+        throw new Error(`Failed to load local Hanzi Writer data for "${character}": ${error.message}`, { cause: error });
     }
 }
 
-async function generateGIF(character) {
-    console.log(`开始生成汉字 "${character}" 的笔顺动画GIF...`);
-    
-    const browser = await puppeteer.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-    
-    const tempFrameDir = path.join(CONFIG.tempDir, character);
-    if (!fs.existsSync(tempFrameDir)) {
-        fs.mkdirSync(tempFrameDir, { recursive: true });
-    }
-    
+function prepareCharacter(value, config = DEFAULT_CONFIG, options = {}) {
+    const character = normalizeCharacter(value);
+    const characterData = loadCharacterData(character, options);
+    const paths = resolveTargetPaths(character, config);
+
+    return {
+        character,
+        characterData,
+        paths,
+        skip: (options.fsImpl || fs).existsSync(paths.outputPath)
+    };
+}
+
+function ensureFFmpeg(execFileSyncFn = execFileSync) {
     try {
-        const page = await browser.newPage();
-        
-        // 设置视口大小（增加边距以包含水印）
-        await page.setViewport({
-            width: CONFIG.width + 40,
-            height: CONFIG.height + 40
-        });
-        
-        // 加载HTML页面
-        const htmlPath = path.join(__dirname, 'index.html');
-        await page.goto(`file://${htmlPath}?char=${encodeURIComponent(character)}`);
-        
-        // 等待Hanzi Writer加载
-        await page.waitForFunction(() => window.writer !== undefined, { timeout: 10000 });
-        
-        // 等待动画准备就绪（增加超时时间，并添加更宽松的检查）
-        try {
-            await page.waitForFunction(() => window.animationReady === true, { timeout: 15000 });
-        } catch {
-            console.warn('等待animationReady超时，继续执行...');
-            // 即使超时也继续，给一些额外时间
-            await page.waitForTimeout(1000);
+        execFileSyncFn('ffmpeg', ['-version'], { stdio: 'ignore' });
+    } catch (error) {
+        throw new Error('FFmpeg is required. Install it before generating GIF files.', { cause: error });
+    }
+}
+
+function removeTemporaryDirectory(paths, fsImpl = fs) {
+    const safeTarget = assertDirectChild(paths.tempRoot, paths.tempFrameDir, 'Temporary cleanup path');
+    fsImpl.rmSync(safeTarget, { recursive: true, force: true });
+}
+
+function reportSecondaryErrors(primaryError, secondaryErrors, logger = console) {
+    if (secondaryErrors.length === 0) {
+        return;
+    }
+
+    if (primaryError) {
+        for (const error of secondaryErrors) {
+            logger.warn(`Cleanup warning: ${error.message}`);
         }
-        
-        console.log('开始录制动画帧...');
-        
-        // 额外等待确保渲染完成
-        await page.waitForTimeout(500);
-        
-        // 录制帧
-        const frameInterval = 1000 / CONFIG.fps; // 每帧间隔（毫秒）
-        const totalDuration = 10000; // 总动画时长（毫秒），增加时长以捕捉完整动画
-        const totalFrames = Math.ceil(totalDuration / frameInterval);
-        
-        // 启动动画并标记开始，使用进度回调
-        await page.evaluate(() => {
-            if (window.writer) {
-                window.animationStarted = true;
-                window.writer.animateCharacter({
-                    onProgress: (progress) => {
-                        window.animationProgress = progress;
-                    }
-                });
-            }
+        return;
+    }
+
+    throw new AggregateError(secondaryErrors, 'Generation completed, but cleanup failed.');
+}
+
+async function generatePreparedGIF(task, options = {}, dependencies = {}) {
+    const config = { ...DEFAULT_CONFIG, ...options };
+    const fsImpl = dependencies.fsImpl || fs;
+    const execFileSyncFn = dependencies.execFileSyncFn || execFileSync;
+    const launchBrowser = dependencies.launchBrowser || ((launchOptions) => puppeteer.launch(launchOptions));
+    const delayFn = dependencies.delayFn || delay;
+    const logger = dependencies.logger || console;
+    const { character, characterData, paths } = task;
+
+    if (task.skip) {
+        return paths.outputPath;
+    }
+
+    if (!options.skipFFmpegCheck) {
+        ensureFFmpeg(execFileSyncFn);
+    }
+
+    fsImpl.mkdirSync(paths.outputRoot, { recursive: true });
+    fsImpl.mkdirSync(paths.tempRoot, { recursive: true });
+    fsImpl.mkdirSync(paths.tempFrameDir, { recursive: true });
+
+    let browser;
+    let primaryError;
+    let result;
+
+    try {
+        const disableSandbox = options.noSandbox === true || process.env.PUPPETEER_NO_SANDBOX === '1';
+        browser = await launchBrowser({
+            headless: 'shell',
+            args: disableSandbox ? ['--no-sandbox', '--disable-setuid-sandbox'] : []
         });
-        
-        // 等待动画真正开始 - 等待第一个笔画出现
-        // 通过检查SVG路径元素或等待一段时间
-        let animationDetected = false;
-        for (let check = 0; check < 60; check++) {
-            await page.waitForTimeout(50);
-            const hasStroke = await page.evaluate(() => {
-                // 检查SVG路径元素
-                const svg = document.querySelector('svg');
-                if (svg) {
-                    const paths = svg.querySelectorAll('path');
-                    // 检查是否有路径的stroke-dasharray或stroke-dashoffset变化（表示动画进行中）
-                    for (let path of paths) {
-                        const style = window.getComputedStyle(path);
-                        const strokeDasharray = style.strokeDasharray;
-                        if (strokeDasharray && strokeDasharray !== 'none' && strokeDasharray !== '0px') {
-                            return true;
-                        }
-                        // 或者检查路径是否可见
-                        if (path.getAttribute('stroke') && path.getAttribute('stroke') !== 'none') {
-                            return true;
-                        }
-                    }
+
+        const page = await browser.newPage();
+        const blockedRequests = [];
+        const pageErrors = [];
+
+        page.on('pageerror', (error) => {
+            pageErrors.push(error);
+        });
+        await page.setRequestInterception(true);
+        page.on('request', (request) => {
+            const requestUrl = request.url();
+            if (/^(file|data|about):/u.test(requestUrl)) {
+                void request.continue().catch((error) => pageErrors.push(error));
+                return;
+            }
+
+            blockedRequests.push(requestUrl);
+            void request.abort('blockedbyclient').catch((error) => pageErrors.push(error));
+        });
+
+        await page.evaluateOnNewDocument((data) => {
+            window.hanziCharacterData = data;
+        }, characterData);
+
+        await page.setViewport({
+            width: config.width + 40,
+            height: config.height + 40
+        });
+
+        const pageUrl = new URL(pathToFileURL(path.join(__dirname, 'index.html')));
+        pageUrl.searchParams.set('char', character);
+        await page.goto(pageUrl.href, { waitUntil: 'load' });
+
+        await page.waitForFunction(
+            () => window.animationReady === true || window.animationError !== null,
+            { timeout: 15000 }
+        );
+
+        const animationState = await page.evaluate(() => ({
+            ready: window.animationReady,
+            error: window.animationError
+        }));
+        if (animationState.error) {
+            throw new Error(`Hanzi Writer failed to load "${character}": ${animationState.error}`);
+        }
+        if (!animationState.ready) {
+            throw new Error(`Hanzi Writer did not become ready for "${character}".`);
+        }
+        if (blockedRequests.length > 0) {
+            throw new Error(`Generation attempted external requests: ${blockedRequests.join(', ')}`);
+        }
+        if (pageErrors.length > 0) {
+            throw new Error(`Page error: ${pageErrors[0].message}`);
+        }
+
+        await delayFn(500);
+        await page.evaluate(() => {
+            window.animationStarted = true;
+            window.writer.animateCharacter({
+                onProgress: (progress) => {
+                    window.animationProgress = progress;
                 }
-                return false;
             });
-            
-            if (hasStroke) {
-                animationDetected = true;
-                console.log('检测到动画开始');
+        });
+
+        let animationDetected = false;
+        for (let check = 0; check < 60; check += 1) {
+            await delayFn(50);
+            animationDetected = await page.evaluate(() => {
+                const svg = document.querySelector('svg');
+                if (!svg) {
+                    return false;
+                }
+
+                return [...svg.querySelectorAll('path')].some((strokePath) => {
+                    const style = window.getComputedStyle(strokePath);
+                    return (
+                        (style.strokeDasharray && style.strokeDasharray !== 'none' && style.strokeDasharray !== '0px') ||
+                        (strokePath.getAttribute('stroke') && strokePath.getAttribute('stroke') !== 'none')
+                    );
+                });
+            });
+
+            if (animationDetected) {
                 break;
             }
         }
-        
-        // 即使没检测到，也等待一段时间确保动画开始
+
         if (!animationDetected) {
-            console.log('等待动画启动...');
-            await page.waitForTimeout(500);
+            await delayFn(500);
         }
-        
-        // 在动画进行的同时录制帧
-        for (let i = 0; i < totalFrames; i++) {
-            const framePath = path.join(tempFrameDir, `frame${String(i).padStart(4, '0')}.png`);
-            
-            // 先截图
-            // 截图整个视口以包含水印
+
+        const frameInterval = 1000 / config.fps;
+        const totalFrames = Math.ceil(config.totalDuration / frameInterval);
+        for (let index = 0; index < totalFrames; index += 1) {
+            const framePath = path.join(paths.tempFrameDir, `frame${String(index).padStart(4, '0')}.png`);
             await page.screenshot({
                 path: framePath,
                 clip: {
                     x: 0,
                     y: 0,
-                    width: CONFIG.width + 40,
-                    height: CONFIG.height + 40
+                    width: config.width + 40,
+                    height: config.height + 40
                 }
             });
-            
-            // 等待下一帧
-            await page.waitForTimeout(frameInterval);
-            
-            // 显示进度
-            if ((i + 1) % 10 === 0 || i === totalFrames - 1) {
-                console.log(`已录制 ${i + 1}/${totalFrames} 帧`);
-            }
+            await delayFn(frameInterval);
         }
-        
-        console.log('开始生成GIF...');
-        
-        const outputPath = path.join(CONFIG.outputDir, `${character}.gif`);
-        
-        // 使用FFmpeg生成GIF
-        if (checkFFmpeg()) {
-            console.log('使用FFmpeg生成GIF...');
-            const outputWidth = CONFIG.width + 40;
-            const outputHeight = CONFIG.height + 40;
-            const ffmpegCmd = `ffmpeg -y -framerate ${CONFIG.fps} -i "${path.join(tempFrameDir, 'frame%04d.png')}" -vf "scale=${outputWidth}:${outputHeight}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" "${outputPath}"`;
-            execSync(ffmpegCmd, { stdio: 'inherit' });
-            console.log(`✓ GIF生成完成: ${outputPath}`);
-        } else {
-            console.warn('\n⚠️  FFmpeg未安装，无法自动生成GIF。');
-            console.log('PNG帧已保存在:', tempFrameDir);
-            console.log('\n请安装FFmpeg后运行以下命令生成GIF:');
-            const outputWidth = CONFIG.width + 40;
-            const outputHeight = CONFIG.height + 40;
-            console.log(`ffmpeg -y -framerate ${CONFIG.fps} -i "${path.join(tempFrameDir, 'frame%04d.png')}" -vf "scale=${outputWidth}:${outputHeight}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" "${outputPath}"`);
-            console.log('\n或安装FFmpeg:');
-            console.log('  macOS: brew install ffmpeg');
-            console.log('  Linux: sudo apt-get install ffmpeg');
-            throw new Error('需要FFmpeg来生成GIF');
-        }
-        
-        // 清理临时文件
-        const files = fs.readdirSync(tempFrameDir);
-        for (const file of files) {
-            fs.unlinkSync(path.join(tempFrameDir, file));
-        }
-        fs.rmdirSync(tempFrameDir);
-        
-        return outputPath;
-        
-    } catch (error) {
-        console.error('生成GIF时出错:', error);
-        throw error;
-    } finally {
-        await browser.close();
-    }
-}
 
-// 从JSON文件读取汉字列表
-function getCharactersFromJSON(jsonPath) {
+        if (blockedRequests.length > 0) {
+            throw new Error(`Generation attempted external requests: ${blockedRequests.join(', ')}`);
+        }
+        if (pageErrors.length > 0) {
+            throw new Error(`Page error: ${pageErrors[0].message}`);
+        }
+
+        const outputWidth = config.width + 40;
+        const outputHeight = config.height + 40;
+        execFileSyncFn(
+            'ffmpeg',
+            [
+                '-y',
+                '-framerate', String(config.fps),
+                '-i', path.join(paths.tempFrameDir, 'frame%04d.png'),
+                '-vf', `scale=${outputWidth}:${outputHeight}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse`,
+                paths.temporaryGifPath
+            ],
+            { stdio: 'inherit' }
+        );
+
+        if (!fsImpl.existsSync(paths.temporaryGifPath) || fsImpl.statSync(paths.temporaryGifPath).size === 0) {
+            throw new Error('FFmpeg did not create a non-empty GIF.');
+        }
+
+        fsImpl.renameSync(paths.temporaryGifPath, paths.outputPath);
+        result = paths.outputPath;
+    } catch (error) {
+        primaryError = error;
+    }
+
+    const secondaryErrors = [];
+    if (browser) {
+        try {
+            await browser.close();
+        } catch (error) {
+            secondaryErrors.push(error);
+        }
+    }
     try {
-        const jsonData = fs.readFileSync(jsonPath, 'utf-8');
-        const data = JSON.parse(jsonData);
-
-        // 支持简化格式: ["中","文"]
-        if (Array.isArray(data)) {
-            const characters = data
-                .filter(item => typeof item === 'string' && item.trim())
-                .map(item => item.trim());
-            return [...new Set(characters)];
-        }
-
-        // 兼容旧格式: { data: { records: [ { word: "中" } ] } }
-        const words = [];
-        if (data.data && data.data.records) {
-            data.data.records.forEach(record => {
-                if (record.word) {
-                    words.push(record.word);
-                }
-            });
-        }
-
-        return [...new Set(words)];
+        removeTemporaryDirectory(paths, fsImpl);
     } catch (error) {
-        console.error('读取JSON文件失败:', error);
-        throw error;
+        secondaryErrors.push(error);
     }
+
+    reportSecondaryErrors(primaryError, secondaryErrors, logger);
+    if (primaryError) {
+        throw primaryError;
+    }
+
+    return result;
 }
 
-// 并发控制函数
-async function runWithConcurrencyLimit(tasks, concurrency = 3) {
+async function generateGIF(character, options = {}, dependencies = {}) {
+    const config = { ...DEFAULT_CONFIG, ...options };
+    const task = prepareCharacter(character, config, dependencies);
+    return generatePreparedGIF(task, options, dependencies);
+}
+
+async function runWithConcurrencyLimit(tasks, concurrency, runner = generatePreparedGIF) {
     const results = [];
     const errors = [];
     const skipped = [];
     let index = 0;
-    
-    const runTask = async (character, taskIndex) => {
-        // 检查文件是否已存在
-        const outputPath = path.join(CONFIG.outputDir, `${character}.gif`);
-        if (fs.existsSync(outputPath)) {
-            skipped.push({ character, path: outputPath });
-            console.log(`⊘ [${taskIndex + 1}/${tasks.length}] 跳过 "${character}" (文件已存在): ${outputPath}`);
-            return;
-        }
-        
-        try {
-            console.log(`\n[${taskIndex + 1}/${tasks.length}] 开始生成汉字 "${character}" 的GIF...`);
-            const generatedPath = await generateGIF(character);
-            results.push({ character, path: generatedPath, success: true });
-            console.log(`✓ [${taskIndex + 1}/${tasks.length}] 成功！GIF文件已保存到: ${generatedPath}`);
-        } catch (error) {
-            console.error(`✗ [${taskIndex + 1}/${tasks.length}] 生成失败: ${error.message}`);
-            errors.push({ character, error: error.message });
-        }
-    };
-    
-    // 创建并发池
-    const workers = [];
-    for (let i = 0; i < concurrency; i++) {
-        workers.push((async () => {
-            while (index < tasks.length) {
-                const currentIndex = index++;
-                if (currentIndex < tasks.length) {
-                    await runTask(tasks[currentIndex], currentIndex);
-                }
+
+    const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+        while (index < tasks.length) {
+            const taskIndex = index;
+            index += 1;
+            const task = tasks[taskIndex];
+
+            if (task.skip) {
+                skipped.push({ character: task.character, path: task.paths.outputPath });
+                continue;
             }
-        })());
-    }
-    
-    // 等待所有工作线程完成
+
+            try {
+                const generatedPath = await runner(task);
+                results.push({ character: task.character, path: generatedPath, success: true });
+            } catch (error) {
+                errors.push({ character: task.character, error: error.message });
+            }
+        }
+    });
+
     await Promise.all(workers);
-    
     return { results, errors, skipped };
 }
 
-// 主函数
-async function main() {
-    // 检查是否提供了JSON文件路径
-    const jsonPath = process.argv[2];
-    let characters = [];
-    let concurrency = 3; // 默认并发数
-    
-    // 检查是否有并发数参数
-    if (process.argv[3] && !isNaN(parseInt(process.argv[3]))) {
-        concurrency = parseInt(process.argv[3]);
+function getCliCharacters(argv, fsImpl = fs) {
+    const firstArgument = argv[0];
+    if (firstArgument && firstArgument.endsWith('.json')) {
+        return getCharactersFromJSON(firstArgument, fsImpl);
     }
-    
-    if (jsonPath && jsonPath.endsWith('.json')) {
-        // 从JSON文件读取汉字列表
-        console.log(`从文件读取汉字列表: ${jsonPath}`);
-        characters = getCharactersFromJSON(jsonPath);
-        console.log(`找到 ${characters.length} 个汉字: ${characters.join(', ')}`);
-        console.log(`并发数: ${concurrency}`);
-    } else {
-        // 单个汉字模式
-        const character = process.argv[2] || CONFIG.character;
-        characters = [character];
-    }
-    
-    if (characters.length === 0) {
-        console.error('没有找到要生成的汉字');
-        process.exit(1);
-    }
-    
-    // 并行生成每个汉字的GIF
-    const startTime = Date.now();
-    const { results, errors, skipped } = await runWithConcurrencyLimit(characters, concurrency);
-    const endTime = Date.now();
-    const duration = ((endTime - startTime) / 1000 / 60).toFixed(2);
-    
-    // 输出总结
-    console.log(`\n========== 生成完成 ==========`);
-    console.log(`总耗时: ${duration} 分钟`);
-    console.log(`成功: ${results.length} 个`);
-    console.log(`跳过: ${skipped.length} 个 (文件已存在)`);
-    console.log(`失败: ${errors.length} 个`);
-    
-    if (errors.length > 0) {
-        console.log(`\n失败的汉字:`);
-        errors.forEach(({ character, error }) => {
-            console.log(`  - ${character}: ${error}`);
-        });
-    }
+
+    return [normalizeCharacter(firstArgument || DEFAULT_CONFIG.character)];
 }
 
-// 运行
+async function main(argv = process.argv.slice(2), dependencies = {}) {
+    const fsImpl = dependencies.fsImpl || fs;
+    const execFileSyncFn = dependencies.execFileSyncFn || execFileSync;
+    const logger = dependencies.logger || console;
+    const characters = getCliCharacters(argv, fsImpl);
+    const concurrency = argv[0]?.endsWith('.json')
+        ? parseConcurrency(argv[1])
+        : DEFAULT_CONCURRENCY;
+    const config = { ...DEFAULT_CONFIG, ...(dependencies.config || {}) };
+    const tasks = characters.map((character) => prepareCharacter(character, config, dependencies));
+
+    if (tasks.some((task) => !task.skip)) {
+        ensureFFmpeg(execFileSyncFn);
+    }
+
+    const runner = (task) => generatePreparedGIF(
+        task,
+        { ...config, skipFFmpegCheck: true },
+        dependencies
+    );
+    const summary = await runWithConcurrencyLimit(tasks, concurrency, runner);
+
+    logger.log('========== Generation complete ==========');
+    logger.log(`Succeeded: ${summary.results.length}`);
+    logger.log(`Skipped: ${summary.skipped.length}`);
+    logger.log(`Failed: ${summary.errors.length}`);
+    for (const failure of summary.errors) {
+        logger.error(`- ${failure.character}: ${failure.error}`);
+    }
+
+    return summary;
+}
+
 if (require.main === module) {
-    main();
+    main()
+        .then((summary) => {
+            if (summary.errors.length > 0) {
+                process.exitCode = 1;
+            }
+        })
+        .catch((error) => {
+            console.error(error.message);
+            process.exitCode = 1;
+        });
 }
 
-module.exports = { generateGIF };
-
+module.exports = {
+    DEFAULT_CONFIG,
+    assertDirectChild,
+    ensureFFmpeg,
+    generateGIF,
+    generatePreparedGIF,
+    getCharactersFromJSON,
+    getCliCharacters,
+    loadCharacterData,
+    main,
+    normalizeCharacter,
+    parseCharacterList,
+    parseConcurrency,
+    prepareCharacter,
+    removeTemporaryDirectory,
+    resolveTargetPaths,
+    runWithConcurrencyLimit
+};

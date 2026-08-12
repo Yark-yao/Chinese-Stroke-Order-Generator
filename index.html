@@ -87,25 +87,42 @@
     <div class="watermark-corner">hanzistroke.com</div>
     
     <div id="character-container"></div>
-    <script src="https://cdn.jsdelivr.net/npm/hanzi-writer@2.2.2/dist/hanzi-writer.min.js"></script>
+    <script src="./node_modules/hanzi-writer/dist/hanzi-writer.min.js"></script>
     <script>
         // 从URL参数获取汉字
         const urlParams = new URLSearchParams(window.location.search);
         const character = urlParams.get('char') || '中';
         
-        const writer = HanziWriter.create('character-container', character, {
-            width: 500,
-            height: 500,
-            padding: 10,
-            strokeColor: '#FFFFFF', // 白色字符
-            strokeWidth: 5, // 增加笔画宽度以适应更大的尺寸
-            showCharacter: false,
-            showOutline: false,
-            delayBetweenStrokes: 400, // 笔画之间的延迟，让动画更慢
-            delayBetweenLoops: 0,
-            strokeAnimationDuration: 1200, // 每个笔画的动画时长，让动画更慢
-            radicalColor: '#FF0000' // 红色笔画高亮
-        });
+        window.animationReady = false;
+        window.animationStarted = false;
+        window.animationProgress = 0;
+        window.animationError = null;
+
+        let writer;
+        try {
+            writer = HanziWriter.create('character-container', character, {
+                width: 500,
+                height: 500,
+                padding: 10,
+                strokeColor: '#FFFFFF', // 白色字符
+                strokeWidth: 5, // 增加笔画宽度以适应更大的尺寸
+                showCharacter: false,
+                showOutline: false,
+                delayBetweenStrokes: 400, // 笔画之间的延迟，让动画更慢
+                delayBetweenLoops: 0,
+                strokeAnimationDuration: 1200, // 每个笔画的动画时长，让动画更慢
+                radicalColor: '#FF0000', // 红色笔画高亮
+                charDataLoader: () => window.hanziCharacterData,
+                onLoadCharDataSuccess: () => {
+                    window.animationReady = true;
+                },
+                onLoadCharDataError: (error) => {
+                    window.animationError = error instanceof Error ? error.message : String(error);
+                }
+            });
+        } catch (error) {
+            window.animationError = error instanceof Error ? error.message : String(error);
+        }
         
         // 创建背景重复水印 - 十字线
         function createWatermarkBg() {
@@ -149,16 +166,6 @@
         // 暴露writer对象供外部访问
         window.writer = writer;
         
-        // 用于通知外部动画已准备好
-        window.animationReady = false;
-        window.animationStarted = false;
-        window.animationProgress = 0;
-        
-        // hanzi-writer的create方法已经加载了字符，等待一小段时间确保渲染完成
-        setTimeout(() => {
-            window.animationReady = true;
-        }, 800);
     </script>
 </body>
 </html>
-
